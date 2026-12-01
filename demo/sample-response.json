@@ -1,0 +1,91 @@
+{
+  "locked_key_response": {
+    "bucket": "videos",
+    "key": "locked-recording.mp4",
+    "status": "retained",
+    "message": "old content remains protected or unconfirmed; delete markers kept so the original URL stays inaccessible",
+    "snapshot_version_count": 3,
+    "deleted_versions": [],
+    "retained_versions": [
+      {
+        "version_id": "0bcd5fe2-5afc-42f2-9550-f1fb0a5abb0d",
+        "is_delete_marker": false,
+        "last_modified": "2026-11-30T07:34:52+00:00",
+        "size": 23,
+        "etag": "\"b385f6563433b3a6f8d4ddf2e9601ea8\"",
+        "reason": "object_locked",
+        "detail": "Access Denied because object protected by object lock.",
+        "lock": "legal_hold=ON"
+      },
+      {
+        "version_id": "2c5920e8-24ea-4941-b258-001ef72122b0",
+        "is_delete_marker": false,
+        "last_modified": "2026-11-30T07:34:52+00:00",
+        "size": 30,
+        "etag": "\"4bdfbc03e2f6befd654673716f3d9ec0\"",
+        "reason": "object_locked",
+        "detail": "Access Denied because object protected by object lock.",
+        "lock": null
+      },
+      {
+        "version_id": "8406e831-cf9f-4fac-8379-01e862964140",
+        "is_delete_marker": true,
+        "last_modified": "2026-11-30T07:34:52+00:00",
+        "size": null,
+        "etag": null,
+        "reason": "delete_marker_retained",
+        "detail": "old content versions remain; original URL must stay inaccessible",
+        "lock": null
+      }
+    ],
+    "delete_markers": [
+      {
+        "version_id": "8406e831-cf9f-4fac-8379-01e862964140",
+        "is_delete_marker": true,
+        "last_modified": "2026-11-30T07:34:52+00:00",
+        "deleted": false,
+        "reason": "delete_marker_retained",
+        "detail": "old content versions remain; original URL must stay inaccessible"
+      }
+    ]
+  },
+  "fully_cleaned_key_response": {
+    "bucket": "videos",
+    "key": "expired-lock-recording.mp4",
+    "status": "completed",
+    "message": "all old versions and delete markers removed; the key no longer exists",
+    "snapshot_version_count": 3,
+    "deleted_versions": [
+      {
+        "version_id": "158c7025-c95b-4232-8261-7516f41fe27c",
+        "is_delete_marker": false,
+        "last_modified": "2026-11-30T07:34:52+00:00",
+        "size": 20,
+        "etag": "\"0b741f7b3df3ae440d1fb3a8d133a327\""
+      },
+      {
+        "version_id": "3fda8272-2daa-4fa4-8ff1-e3ca569fe8ae",
+        "is_delete_marker": false,
+        "last_modified": "2026-11-30T07:34:52+00:00",
+        "size": 30,
+        "etag": "\"306f00b1cda3cbec1c6a4336a149bfd5\""
+      },
+      {
+        "version_id": "b8f7daa4-9e45-4646-8d85-4b6c75a6c161",
+        "is_delete_marker": true,
+        "last_modified": "2026-11-30T07:34:52+00:00"
+      }
+    ],
+    "retained_versions": [],
+    "delete_markers": [
+      {
+        "version_id": "b8f7daa4-9e45-4646-8d85-4b6c75a6c161",
+        "is_delete_marker": true,
+        "last_modified": "2026-11-30T07:34:52+00:00",
+        "deleted": true,
+        "reason": null,
+        "detail": null
+      }
+    ]
+  }
+}
