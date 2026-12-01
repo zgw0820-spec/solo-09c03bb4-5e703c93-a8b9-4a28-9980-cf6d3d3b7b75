@@ -1,23 +1,31 @@
 """End-to-end API demonstration.
 
-Assumes ``demo.seed`` has run. Calls the FastAPI service over HTTP and
-verifies the outcomes with boto3, including the "same-name re-upload works"
-case and the "original URL stays inaccessible" guarantee.
+Re-seeds ``demo.seed`` first (the demo is destructive), then calls the FastAPI
+service over HTTP and verifies the outcomes with boto3, including the
+"same-name re-upload works" case and the "original URL stays inaccessible"
+guarantee.
 
     docker compose run --rm cleaner python -m demo.run_demo
-    API=http://127.0.0.1:8000 MINIO_ENDPOINT=http://127.0.0.1:9000 python -m demo.run_demo
+    CLEANUP_API=http://127.0.0.1:8000 MINIO_ENDPOINT=http://127.0.0.1:9000 python -m demo.run_demo
 """
 from __future__ import annotations
 
 import json
 import os
+import uuid
 
 import boto3
 import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from .seed import BUCKET, EXPIRABLE_KEY, LIVE_KEY, LOCKED_KEY
+# Each run uses a fresh bucket unless DEMO_BUCKET is given, so the demo can be
+# re-run without old versions (and old locks) piling up.  demo.seed reads the
+# same env var.
+if not os.getenv("DEMO_BUCKET"):
+    os.environ["DEMO_BUCKET"] = f"videos-{uuid.uuid4().hex[:8]}"
+
+from .seed import BUCKET, EXPIRABLE_KEY, LIVE_KEY, LOCKED_KEY  # noqa: E402
 
 API = os.getenv("CLEANUP_API", "http://127.0.0.1:8000")
 
@@ -52,6 +60,14 @@ def call_cleanup(key: str):
 
 
 def main() -> None:
+    import subprocess
+    import sys
+
+    # The demo is destructive (it fully clears one key), so always start from
+    # a freshly seeded bucket; a second run would otherwise hit key_not_found.
+    print("re-seeding demo data…")
+    subprocess.run([sys.executable, "-m", "demo.seed"], check=True)
+
     s3 = s3_client()
 
     print(f"API endpoint: {API}")

@@ -14,6 +14,7 @@ from .cleanup import (
     list_versions,
 )
 from .config import get_settings
+from .lock_cache import get_lock_cache
 from .s3 import get_s3_client
 
 app = FastAPI(
@@ -93,6 +94,7 @@ def cleanup(req: CleanupRequest, s3=Depends(get_s3_client)):
         req.bucket,
         req.key,
         max_versions_per_key=settings.max_versions_per_key,
+        lock_cache=get_lock_cache(),
     )
     return CleanupResponse(
         bucket=result.bucket,

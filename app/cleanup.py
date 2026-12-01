@@ -15,6 +15,16 @@ Business rules (see README for the full contract):
   kept, so the original URL stays inaccessible.
 * The response reports deleted versions, retained versions and the reason
   why each retained entry could not be removed.
+* A bounded in-process cache remembers COMPLIANCE retention deadlines that
+  MinIO itself confirmed.  When a later round sees the *same* (bucket, key,
+  content version ID) in its first listing and the confirmed deadline is
+  still in the future, that version's delete call and lock lookups are
+  skipped; at/after the deadline the original flow runs again.  Only
+  COMPLIANCE deadlines are cacheable: GOVERNANCE, Legal Hold ON, ``null``
+  version IDs and failed lock lookups always use the original flow.
+* The cache key includes the exact bucket, key and content version ID from
+  this round's first listing, so a missed lookup can never make the cleaner
+  act on a version it did not see in that listing.
 """
 from __future__ import annotations
 
@@ -23,6 +33,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol
 
 from botocore.exceptions import ClientError
+
+from .lock_cache import ComplianceRetentionCache, get_lock_cache
 
 # Status values returned in the response.
 STATUS_COMPLETED = "completed"      # all old content gone, delete marker(s) reclaimed
@@ -37,6 +49,10 @@ REASON_MARKER_KEPT = "delete_marker_retained"   # marker kept because content ve
 REASON_MARKER_FAILED = "delete_marker_delete_failed"
 REASON_NEW_VERSION = "concurrent_new_version"   # appeared after the first listing
 REASON_NOT_LATEST = "latest_is_not_delete_marker"
+
+# Where a retained version's lock evidence came from.
+LOCK_SOURCE_MINIO = "minio"          # delete error / retention query in this round
+LOCK_SOURCE_CACHE = "retention_cache"  # previously MinIO-confirmed COMPLIANCE deadline
 
 
 class CleanupError(Exception):
@@ -158,36 +174,98 @@ def list_versions(s3: S3ClientLike, bucket: str, key: str) -> List[VersionEntry]
     return entries
 
 
-def _lock_description(s3: S3ClientLike, bucket: str, key: str, version_id: str) -> Optional[str]:
-    """Best-effort human-readable reason when a version is still protected."""
+def _as_datetime(value: Any) -> Optional[_dt.datetime]:
+    if isinstance(value, _dt.datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=_dt.timezone.utc)
+    return parsed.astimezone(_dt.timezone.utc)
+
+
+@dataclass
+class LockState:
+    """What the lock lookups learned about one content version."""
+
+    description: Optional[str] = None
+    compliance_until: Optional[_dt.datetime] = None
+    legal_hold_on: bool = False
+    lookup_failed: bool = False
+
+    @property
+    def cacheable(self) -> bool:
+        # Only a confirmed COMPLIANCE deadline is cacheable, and only when both
+        # lock lookups succeeded: a failed lookup, GOVERNANCE-only retention or
+        # Legal Hold ON must keep using the original flow.
+        return (
+            self.compliance_until is not None
+            and not self.legal_hold_on
+            and not self.lookup_failed
+        )
+
+
+# Error codes that mean "no lock configuration / nothing to report", as opposed
+# to "the lookup itself did not answer".  The former leave the version unlocked;
+# the latter make the result unconfirmed and therefore uncacheable.
+_LOCK_LOOKUP_EMPTY_CODES = frozenset(
+    {"NoSuchObjectLockConfiguration", "NoSuchObjectLegalHoldConfiguration",
+     "NoSuchKey", "NotFound"}
+)
+_LOCK_LOOKUP_FAILED_CODES = frozenset(
+    {"AccessDenied", "InternalError", "500", "503", "SlowDown", "ServiceUnavailable"}
+)
+
+
+def _lock_state(s3: S3ClientLike, bucket: str, key: str, version_id: str) -> LockState:
+    """Best-effort lock details, keeping structured data for the cache.
+
+    ``RetainUntilDate`` comes straight from MinIO's retention API, so a future
+    COMPLIANCE deadline seen here is a MinIO-confirmed fact.  Any failed lookup
+    marks the state uncacheable.
+    """
     parts: List[str] = []
+    state = LockState()
     try:
         retention_resp = s3.get_object_retention(Bucket=bucket, Key=key, VersionId=version_id)
-        retention = retention_resp.get("Retention", retention_resp)
-        mode = retention.get("RetentionMode")
+        retention = retention_resp.get("Retention", retention_resp) or {}
+        # Botocore (real MinIO/S3) parses the response into Retention.Mode;
+        # some S3-compatible servers expose the flat ``RetentionMode`` key.
+        mode = retention.get("Mode") or retention.get("RetentionMode")
         until = retention.get("RetainUntilDate")
         if mode:
             parts.append(f"retention={mode}" + (f" until {_iso(until)}" if until else ""))
+            if mode == "COMPLIANCE":
+                state.compliance_until = _as_datetime(until)
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
-        if code in ("NoSuchObjectLockConfiguration", "NoSuchKey", "NotFound",
-                    "AccessDenied", "InternalError", "500", "503"):
+        if code in _LOCK_LOOKUP_EMPTY_CODES:
             pass
         else:
-            parts.append(f"retention_lookup={code}")
+            state.lookup_failed = True
+            if code not in _LOCK_LOOKUP_FAILED_CODES:
+                parts.append(f"retention_lookup={code}")
     try:
         hold_resp = s3.get_object_legal_hold(Bucket=bucket, Key=key, VersionId=version_id)
         hold = hold_resp.get("LegalHold", hold_resp)
         if hold.get("Status") == "ON":
             parts.append("legal_hold=ON")
+            state.legal_hold_on = True
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
-        if code in ("NoSuchObjectLegalHoldConfiguration", "NoSuchKey", "NotFound",
-                    "AccessDenied", "InternalError", "500", "503"):
+        if code in _LOCK_LOOKUP_EMPTY_CODES:
             pass
         else:
-            parts.append(f"legal_hold_lookup={code}")
-    return "; ".join(parts) if parts else None
+            state.lookup_failed = True
+            if code not in _LOCK_LOOKUP_FAILED_CODES:
+                parts.append(f"legal_hold_lookup={code}")
+    state.description = "; ".join(parts) if parts else None
+    return state
 
 
 def _classify_delete_error(error: Dict[str, Any]) -> str:
@@ -246,8 +324,14 @@ def cleanup_key(
     key: str,
     *,
     max_versions_per_key: int = 100,
+    lock_cache: Optional[ComplianceRetentionCache] = None,
 ) -> CleanupResult:
-    """Run the full single-key cleanup contract. Raises ``CleanupError`` on bad input."""
+    """Run the full single-key cleanup contract. Raises ``CleanupError`` on bad input.
+
+    ``lock_cache`` defaults to the process-wide cache.  Pass a fresh
+    ``ComplianceRetentionCache`` to isolate a request from earlier rounds.
+    """
+    cache = lock_cache if lock_cache is not None else get_lock_cache()
     result = CleanupResult(bucket=bucket, key=key, status=STATUS_RETAINED)
 
     # 1. First listing — this snapshot's version IDs are the only ones we act on.
@@ -274,8 +358,20 @@ def cleanup_key(
     content = [e for e in snapshot if not e.is_delete_marker]
     markers = [e for e in snapshot if e.is_delete_marker]
 
-    # 2. Delete every content version using the IDs from the first listing.
-    content_ids = [e.version_id for e in content]
+    # 1b. Split content versions into those whose COMPLIANCE deadline MinIO
+    #     previously confirmed (still in the future → no delete / no lock
+    #     lookups) and those that must go through the original flow.
+    cached_by_id: Dict[str, Any] = {}
+    to_delete: List[VersionEntry] = []
+    for entry in content:
+        cached = cache.lookup(bucket, key, entry.version_id)
+        if cached is None:
+            to_delete.append(entry)
+        else:
+            cached_by_id[entry.version_id] = cached
+
+    # 2. Delete every remaining content version using the IDs from the first listing.
+    content_ids = [e.version_id for e in to_delete]
     delete_errors = _delete_content_versions(s3, bucket, key, content_ids)
     error_by_id = {e["version_id"]: e for e in delete_errors}
 
@@ -288,13 +384,42 @@ def cleanup_key(
     retained_versions: List[Dict[str, Any]] = []
 
     for entry in content:
+        cached = cached_by_id.get(entry.version_id)
+        if cached is not None:
+            # Still covered by a MinIO-confirmed COMPLIANCE deadline: no delete
+            # call and no lock lookups were made this round.  A skipped version
+            # that the re-check still lists is reported as retained, noting the
+            # deadline it is confirmed to be locked until.
+            confirmed_until = _iso(cached.retain_until)
+            if entry.version_id in existing_ids:
+                retained_versions.append(
+                    {
+                        "version_id": entry.version_id,
+                        "is_delete_marker": False,
+                        "last_modified": entry.last_modified,
+                        "size": entry.size,
+                        "etag": entry.etag,
+                        "reason": REASON_LOCKED,
+                        "detail": (
+                            "skipped: MinIO-confirmed COMPLIANCE retention has not "
+                            f"expired yet (until {confirmed_until})"
+                        ),
+                        "lock": f"retention=COMPLIANCE until {confirmed_until}",
+                        "lock_source": LOCK_SOURCE_CACHE,
+                        "retained_until": confirmed_until,
+                    }
+                )
+            continue
+
         err = error_by_id.get(entry.version_id)
         if err is not None:
             # S3 reported a per-version delete error (e.g. object lock). That is
             # authoritative; keep the error reason and enrich with lock details.
             reason = err["reason"]
             detail = err.get("message") or err.get("code")
-            lock_info = _lock_description(s3, bucket, key, entry.version_id)
+            lock = _lock_state(s3, bucket, key, entry.version_id)
+            if lock.cacheable:
+                cache.record(bucket, key, entry.version_id, lock.compliance_until)
             retained_versions.append(
                 {
                     "version_id": entry.version_id,
@@ -304,12 +429,16 @@ def cleanup_key(
                     "etag": entry.etag,
                     "reason": reason,
                     "detail": detail,
-                    "lock": lock_info,
+                    "lock": lock.description,
+                    "lock_source": LOCK_SOURCE_MINIO,
                 }
             )
         elif entry.version_id in existing_ids:
             # No error reported but the version is still listed: the delete was
             # accepted but cannot be confirmed.
+            lock = _lock_state(s3, bucket, key, entry.version_id)
+            if lock.cacheable:
+                cache.record(bucket, key, entry.version_id, lock.compliance_until)
             retained_versions.append(
                 {
                     "version_id": entry.version_id,
@@ -319,7 +448,8 @@ def cleanup_key(
                     "etag": entry.etag,
                     "reason": REASON_NOT_CONFIRMED,
                     "detail": "version still present after delete call",
-                    "lock": _lock_description(s3, bucket, key, entry.version_id),
+                    "lock": lock.description,
+                    "lock_source": LOCK_SOURCE_MINIO,
                 }
             )
         else:

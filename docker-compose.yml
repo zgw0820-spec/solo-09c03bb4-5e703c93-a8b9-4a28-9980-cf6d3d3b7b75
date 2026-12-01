@@ -18,11 +18,24 @@ services:
       retries: 12
     restart: unless-stopped
 
+  # Test-only request counter in front of MinIO.  demo/verify_cache.py reads
+  # its /__stats to prove how many S3 requests each cleanup round emits.
+  count-proxy:
+    build: .
+    container_name: cleanup-count-proxy
+    command: ["python", "-m", "scripts.count_proxy", "--listen", "9002", "--upstream", "http://minio:9000"]
+    ports:
+      - "9002:9002"
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+
   cleaner:
     build: .
     container_name: cleanup-api
     environment:
-      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ENDPOINT: http://count-proxy:9002
       MINIO_ACCESS_KEY: minioadmin
       MINIO_SECRET_KEY: minioadmin
       MINIO_REGION: us-east-1
@@ -32,6 +45,8 @@ services:
     depends_on:
       minio:
         condition: service_healthy
+      count-proxy:
+        condition: service_started
     restart: unless-stopped
 
 volumes:

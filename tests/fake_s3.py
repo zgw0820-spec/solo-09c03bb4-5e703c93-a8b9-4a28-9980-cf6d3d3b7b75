@@ -28,6 +28,16 @@ class FakeS3:
         self.force_errors: Dict[tuple, tuple] = {}
         # When True, delete_objects raises a batch-level AccessDenied.
         self.raise_batch_access_denied = False
+        # Call counters, used to prove which S3 requests a cleanup round made.
+        self.counts: Dict[str, int] = {
+            "list_object_versions": 0,
+            "delete_objects": 0,
+            "delete_object": 0,
+            "get_object_retention": 0,
+            "get_object_legal_hold": 0,
+        }
+        # Version IDs sent to delete_objects, one list per call.
+        self.delete_objects_requests: List[List[str]] = []
 
     # ---------------------------------------------------------------- setup
     def create_bucket(self, name: str) -> None:
@@ -78,6 +88,7 @@ class FakeS3:
 
     # ------------------------------------------------------------- S3 surface
     def list_object_versions(self, **kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        self.counts["list_object_versions"] += 1
         bucket = kwargs["Bucket"]
         prefix = kwargs["Prefix"]
         data = self._bucket(bucket)
@@ -123,6 +134,10 @@ class FakeS3:
         return None
 
     def delete_objects(self, **kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        self.counts["delete_objects"] += 1
+        self.delete_objects_requests.append(
+            [obj["VersionId"] for obj in kwargs["Delete"]["Objects"]]
+        )
         if self.raise_batch_access_denied:
             raise _ce("AccessDenied", "object lock protects the bucket")
         bucket = kwargs["Bucket"]
@@ -154,6 +169,7 @@ class FakeS3:
         return {"Deleted": deleted, "Errors": errors}
 
     def delete_object(self, **kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        self.counts["delete_object"] += 1
         bucket, key, vid = kwargs["Bucket"], kwargs["Key"], kwargs["VersionId"]
         item = self._find(bucket, key, vid)
         if item is None:
@@ -171,6 +187,7 @@ class FakeS3:
         return {"DeleteMarker": True, "VersionId": str(uuid.uuid4())}
 
     def get_object_retention(self, **kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        self.counts["get_object_retention"] += 1
         item = self._find(kwargs["Bucket"], kwargs["Key"], kwargs["VersionId"])
         if item is None:
             raise _ce("NoSuchKey", status=404)
@@ -180,6 +197,7 @@ class FakeS3:
         return {"RetentionMode": lock["mode"], "RetainUntilDate": lock["until"]}
 
     def get_object_legal_hold(self, **kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        self.counts["get_object_legal_hold"] += 1
         item = self._find(kwargs["Bucket"], kwargs["Key"], kwargs["VersionId"])
         if item is None:
             raise _ce("NoSuchKey", status=404)

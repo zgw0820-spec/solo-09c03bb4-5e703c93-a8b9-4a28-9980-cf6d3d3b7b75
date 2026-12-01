@@ -33,6 +33,7 @@ import time
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 BUCKET = os.getenv("DEMO_BUCKET", "videos")
 
@@ -106,14 +107,22 @@ def seed(s3) -> None:
     s3.put_object(
         Bucket=BUCKET, Key=EXPIRABLE_KEY, Body=b"recording-v1-retention-expired"
     )
-    s3.put_object_retention(
-        Bucket=BUCKET,
-        Key=EXPIRABLE_KEY,
-        Retention={
-            "Mode": "GOVERNANCE",
-            "RetainUntilDate": now - dt.timedelta(days=1),
-        },
-    )
+    try:
+        s3.put_object_retention(
+            Bucket=BUCKET,
+            Key=EXPIRABLE_KEY,
+            Retention={
+                "Mode": "GOVERNANCE",
+                "RetainUntilDate": now - dt.timedelta(days=1),
+            },
+        )
+    except ClientError as exc:
+        # Real MinIO refuses to write a retention date in the past
+        # (MalformedXML).  The scenario is unchanged: the version carries no
+        # lock at cleanup time, so its old content is removable.
+        if exc.response["Error"]["Code"] != "MalformedXML":
+            raise
+        print(f"  MinIO rejected a past RetainUntilDate; {EXPIRABLE_KEY} left unlocked")
     s3.put_object(Bucket=BUCKET, Key=EXPIRABLE_KEY, Body=b"recording-v2-no-lock")
     s3.delete_object(Bucket=BUCKET, Key=EXPIRABLE_KEY)
     print(f"seeded {EXPIRABLE_KEY}: 2 removable versions + delete marker")
